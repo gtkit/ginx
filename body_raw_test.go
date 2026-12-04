@@ -90,6 +90,58 @@ func TestRawBodyReadErrorNotCached(t *testing.T) {
 	}
 }
 
+func TestBodyReadFailureIsKeptForLaterConsumers(t *testing.T) {
+	tests := []struct {
+		name string
+		read func(*gin.Context) error
+	}{
+		{name: "probe first", read: func(c *gin.Context) error { return ParseBody(c).Err }},
+		{name: "raw first", read: func(c *gin.Context) error {
+			_, err := RawBody(c)
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newContext(http.MethodPost, "/preferences", ContentTypeJSON, "")
+			original := &trackingReadCloser{
+				reader: io.MultiReader(strings.NewReader("{"), &trackingReadCloser{err: io.ErrUnexpectedEOF}),
+			}
+			c.Request.Body = original
+			if err := tt.read(c); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("first read err = %v", err)
+			}
+			if raw, err := RawBody(c); raw != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("later RawBody = %q, err = %v", raw, err)
+			}
+			if err := BindBodyCached(c, &struct{}{}); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("BindBodyCached err = %v", err)
+			}
+			if err := BindBody(c, &struct{}{}); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("BindBody err = %v", err)
+			}
+			if err := c.Request.Body.Close(); err != nil || !original.closed {
+				t.Fatalf("original closed = %v, err = %v", original.closed, err)
+			}
+		})
+	}
+}
+
+func TestParseBodyPreservesHardLimitForLaterConsumers(t *testing.T) {
+	c := newContext(http.MethodPost, "/preferences", ContentTypeJSON, `{"locale":"en"}`)
+	LimitRequestBody(c, 5)
+
+	if result := ParseBody(c); result.Available || !IsRequestBodyTooLarge(result.Err) {
+		t.Fatalf("ParseBody = %+v", result)
+	}
+	if raw, err := RawBody(c); raw != nil || !IsRequestBodyTooLarge(err) {
+		t.Fatalf("RawBody = %q, err = %v", raw, err)
+	}
+	if err := BindBody(c, &struct{}{}); !IsRequestBodyTooLarge(err) {
+		t.Fatalf("BindBody err = %v", err)
+	}
+}
+
 func TestBindBodyCachedRepeatedBind(t *testing.T) {
 	const body = `{"token":"body-token","scene":"abc"}`
 	c := newContext(http.MethodPost, "/x?token=query-token", "application/json", body)

@@ -20,9 +20,9 @@
 
 gin 的 `ShouldBind`、`c.Query`、`c.Param` 等原生 API 在简单场景下足够好用，但在跨服务、生产级别的 Go 服务中，几个反复出现的痛点并没有原生解决：
 
-**body 是一次性资源。** gin 的 body 读取流在第一个消费者消费后即关闭，后续调用 `ShouldBind` 读到空 body。本包在读取后自动回填：`ParseBody`、`RawBody` 读取后回填完整字节并按请求缓存，可重复调用、彼此自由组合；而 `BindBody` 直接消费 body 流（一次性语义），其后不应再假定 body 可读，需要重复绑定（如 webhook 先验签再绑定）请用 `BindBodyCached`。
+**body 是一次性输入流。** `ParseBody` 探测后恢复请求流，`RawBody` 完整读取成功后回填字节并按请求缓存。读取失败后，后续读取会得到底层错误。需要重复绑定时使用 `BindBodyCached`。
 
-**输入来源的信任边界需要显式划分。** gin 的 `ShouldBind` 在 form 模式下会合并 URL query 和 body，这在大多数安全敏感场景是不期望的——攻击者可以在 URL 中注入参数覆盖 body 中的字段。`BindBody` 通过临时清空 `RawQuery` 严格执行"只信 body、不信 query"原则。
+**表单绑定有明确的数据来源。** `BindBody` 使用 Gin 原生绑定器读取请求体字段。上游预解析表单后，绑定仍使用 body 字段，原来的 URL 查询和表单状态可继续使用。
 
 **类型安全不应止步于字符串。** gin 的路由参数和 query 值都是字符串，业务代码中充斥着 `strconv.Atoi`、`strconv.ParseBool` 等样板转换。本包通过 Go 1.18+ 泛型提供 `Query[T]`、`Param[T]`、`Body[T]`、`Header[T]`，将字符串到目标类型的转换收敛在包内，调用方只需声明目标类型。
 
@@ -38,7 +38,7 @@ gin 的 `ShouldBind`、`c.Query`、`c.Param` 等原生 API 在简单场景下足
 go get github.com/gtkit/ginx
 ```
 
-要求 Go 1.26+。
+要求 Go 1.27.4 或更高版本。
 
 ## API
 
@@ -51,11 +51,11 @@ go get github.com/gtkit/ginx
 | `BindBodyCached(c, obj) error` | 基于缓存字节绑定，同一请求可重复调用 |
 | `RequireContentType(c, types...) error` | Content-Type 白名单校验 |
 | `SingleValueHeader(c, key) (string, error)` | 读取并校验单值 header |
-| `SingleValueQuery(c, key) (string, error)` | 读取并校验单值 query（防参数污染） |
+| `SingleValueQuery(c, key) (string, error)` | 读取单值 query，检查重复字段和查询编码 |
 | `Query[T](c, key, def) T` / `Param[T](c, key, def) T` | 泛型类型化取值，缺失/非法回退默认值（宽松） |
 | `QueryStrict[T](c, key) (T, error)` | 严格类型化取单值 query，区分缺失/重复/非法，便于返回 400 |
 | `QuerySlice[T](c, key) []T` | 重复 query 参数的类型化切片提取（如 `?id=1&id=2`），无效值静默跳过 |
-| `QuerySliceStrict[T](c, key) ([]T, error)` | 严格切片提取，遇任一非法值（含空值）报错，不静默跳过 |
+| `QuerySliceStrict[T](c, key) ([]T, error)` | 严格切片提取，查询编码或任一值无效时返回错误 |
 | `Body[T](c, field, def) T` | 从 body（JSON / Form）取字段并类型化，通过 ParseBody 缓存 |
 | `Header[T](c, key, def) T` | 读取单值 header 并类型化，重复/非法回退默认值 |
 | `ContextValue[T](c, key) (T, bool)` | 从 gin.Context 键值存储中读取类型化值（中间件注入），类型不匹配返回 false |
@@ -63,7 +63,7 @@ go get github.com/gtkit/ginx
 | `IsRequestBodyTooLarge(err) bool` | 判断 err 是否因 body 超过硬上限产生 |
 | `MaxBodyBytes` | `ParseBody` 的解析软上限（8 KiB） |
 | `ContentTypeJSON` / `ContentTypeForm` | body Content-Type 常量，供 `RequireContentType` 等使用 |
-| `ErrDuplicateQuery` / `ErrQueryMissing` / `ErrInvalidQueryValue` | `QueryStrict` / `QuerySliceStrict` 哨兵错误 |
+| `ErrDuplicateQuery` / `ErrQueryMissing` / `ErrInvalidQueryValue` | 严格查询辅助函数的哨兵错误 |
 | `ErrDuplicateHeader` / `ErrInvalidHeaderValue` / `ErrInvalidBindContext` | header / 绑定哨兵错误 |
 | `ErrNoBody` / `ErrBodyTooLarge` / `ErrUnsupportedContentType` / `ErrMalformedBody` | `ParseBody` 失败原因哨兵错误（经 `BodySources.Err` 透出） |
 
@@ -125,6 +125,8 @@ uid, err := ginx.SingleValueQuery(c, "uid") // ?uid=1&uid=2 -> ErrDuplicateQuery
 
 > `Query[T]` 是宽松便利函数：同名参数出现多个值（`?id=1&id=2`）时静默取第一个，缺失/非法回退默认值，不报错。
 > 需要严格区分缺失/重复/非法、或防御 HTTP 参数污染时，请改用 `QueryStrict` 或 `SingleValueQuery`。
+
+`SingleValueQuery`、`QueryStrict` 与 `QuerySliceStrict` 均校验完整 URL 查询串。无效编码统一返回 `ErrInvalidQueryValue`，调用方可用 `errors.Is` 判断。
 
 需要明确报错（区分缺失 / 重复 / 非法，便于返回 400）时用严格版：
 
@@ -217,7 +219,13 @@ flag := ginx.Header(c, "X-Flag", false)      // X-Flag: true → true
 
 ## 使用约束
 
-- **并发**：与 gin.Context 一致，本包函数会替换 `c.Request.Body`、临时修改 `URL.RawQuery`，仅限在处理该请求的 handler goroutine 内调用
-- **multipart/form-data 不支持**：multipart 通常携带文件、体积大，与按 `MaxBodyBytes` 轻量探取的定位冲突
-- **`BindBody` 一次性语义**：绑定会消费 body 流，同一请求内二次调用读到空 body；如需先探取字段再绑定，先 `ParseBody`（会回填 body）再 `BindBody`
+- **并发**。本包会替换 `c.Request.Body` 和更新表单缓存，请在处理该请求的 handler goroutine 内调用。
+- **multipart/form-data**。用 `BindBody` 绑定 multipart 表单。`ParseBody` 的探测范围为 JSON 和 URL 编码表单。
+- **请求体顺序**。先调用 `LimitRequestBody` 设置硬上限。需要先探测字段时调用 `ParseBody`，需要重复绑定时调用 `BindBodyCached`。
 - **JSON 数字**：以 `json.Number` 原文承载，`BodyString` 对任意大小的整数不丢精度（如雪花 ID）
+
+## 发版
+
+在仓库根目录的干净 `main` 分支运行 `make release-patch` 或 `make release-minor`。命令校验推送远端并创建版本提交与本地标签，然后把该提交推送到远端 `main`。
+
+`make push-tag` 要求标签对应的提交与远端 `main` 一致，并校验该提交的 `ci.yml` 工作流在 `main` 上由 push 触发且成功。人工确认 CI 已通过时，可用现有的 `SKIP_CI_CHECK=1` 选项跳过 CI 查询，候选校验继续执行。

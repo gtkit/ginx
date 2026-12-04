@@ -18,19 +18,23 @@ const ctxKeyRawBodyCache = "ginx.raw_body_cache"
 //
 // 本函数不设长度上限：请配合 LimitRequestBody 使用，超过硬上限时返回的错误可用
 // IsRequestBodyTooLarge 判定。context、Request 或 body 为 nil 时返回 ErrNoBody；
-// 读取失败时如实返回错误且不缓存。
+// 读取失败后，该流继续返回底层错误，只有完整的 body 才进入缓存。
 func RawBody(c *gin.Context) ([]byte, error) {
 	if c == nil || c.Request == nil || c.Request.Body == nil {
 		return nil, ErrNoBody
+	}
+	body := c.Request.Body
+	if failed, ok := body.(*failedBody); ok {
+		return nil, fmt.Errorf("read raw body: %w", failed.err)
 	}
 	if v, ok := c.Get(ctxKeyRawBodyCache); ok {
 		if cached, typeOK := v.([]byte); typeOK {
 			return cached, nil
 		}
 	}
-	body := c.Request.Body
 	raw, err := io.ReadAll(body)
 	if err != nil {
+		preserveBodyReadError(c.Request, err)
 		return nil, fmt.Errorf("read raw body: %w", err)
 	}
 	c.Request.Body = newMultiReadCloser(bytes.NewReader(raw), body)

@@ -3,6 +3,7 @@ package ginx
 import (
 	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -211,6 +212,9 @@ func TestParseBody(t *testing.T) {
 		{name: "get skipped", method: http.MethodGet, ct: "application/json", body: `{"k":"v"}`, wantErr: ErrNoBody},
 		{name: "invalid json", method: http.MethodPost, ct: "application/json", body: `{`, wantErr: ErrMalformedBody},
 		{name: "json trailing data", method: http.MethodPost, ct: "application/json", body: `{"k":"v"} x`, wantErr: ErrMalformedBody},
+		{name: "json trailing whitespace", method: http.MethodPost, ct: "application/json", body: "{\"k\":\"v\"} \t\r\n", wantOK: true, wantJSON: true},
+		{name: "json trailing document", method: http.MethodPost, ct: "application/json", body: `{"k":"v"} {"k":"w"}`, wantErr: ErrMalformedBody},
+		{name: "json trailing delimiter", method: http.MethodPost, ct: "application/json", body: `{"k":"v"}]`, wantErr: ErrMalformedBody},
 		{name: "invalid form encoding", method: http.MethodPost, ct: "application/x-www-form-urlencoded", body: "k=%zz", wantErr: ErrMalformedBody},
 	}
 	for _, tt := range tests {
@@ -461,6 +465,14 @@ func TestBindBody(t *testing.T) {
 			wantRawURL: "token=query-token",
 		},
 		{
+			name:       "json mixed case",
+			target:     "/x?token=query-token",
+			ct:         "Application/JSON; charset=utf-8",
+			body:       `{"token":"body-token"}`,
+			want:       "body-token",
+			wantRawURL: "token=query-token",
+		},
+		{
 			name:       "form body",
 			target:     "/x?token=query-token",
 			ct:         "application/x-www-form-urlencoded",
@@ -493,6 +505,95 @@ func TestBindBody(t *testing.T) {
 				t.Fatalf("RawQuery = %q, want %q", got, tt.wantRawURL)
 			}
 		})
+	}
+}
+
+func TestFormBindingUsesBodyAfterParse(t *testing.T) {
+	tests := []struct {
+		name   string
+		bind   func(*gin.Context, any) error
+		cached bool
+	}{
+		{name: "direct", bind: BindBody},
+		{name: "cached", bind: BindBodyCached, cached: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newContext(http.MethodPost, "/preferences?source=url", ContentTypeForm, "locale=en")
+			if tt.cached {
+				if _, err := RawBody(c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := c.Request.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+
+			var dst struct {
+				Locale string `form:"locale"`
+				Source string `form:"source"`
+			}
+			if err := tt.bind(c, &dst); err != nil {
+				t.Fatal(err)
+			}
+			if dst.Locale != "en" || dst.Source != "" {
+				t.Fatalf("bound form = %+v", dst)
+			}
+			if c.Request.URL.RawQuery != "source=url" || c.Request.Form.Get("source") != "url" {
+				t.Fatal("original query or parsed form changed")
+			}
+		})
+	}
+}
+
+func TestBindBodyFormIgnoresQuerySyntax(t *testing.T) {
+	c := newContext(http.MethodPost, "/preferences", ContentTypeForm, "locale=en")
+	c.Request.URL.RawQuery = "tab=%"
+	var dst struct {
+		Locale string `form:"locale"`
+	}
+	if err := BindBody(c, &dst); err != nil || dst.Locale != "en" {
+		t.Fatalf("bound form = %+v, err = %v", dst, err)
+	}
+	if c.Request.URL.RawQuery != "tab=%" || c.Request.PostForm.Get("locale") != "en" {
+		t.Fatal("original query or body form is unavailable")
+	}
+}
+
+func TestBindBodyMultipartKeepsFormOnRequest(t *testing.T) {
+	var body strings.Builder
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("locale", "en"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c := newContext(http.MethodPost, "/preferences?source=url", writer.FormDataContentType(), body.String())
+	if err := c.Request.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	var dst struct {
+		Locale string `form:"locale"`
+		Source string `form:"source"`
+	}
+	if err := BindBody(c, &dst); err != nil {
+		t.Fatal(err)
+	}
+	form := c.Request.MultipartForm
+	if form == nil {
+		t.Fatal("multipart form unavailable on original request")
+	}
+	t.Cleanup(func() {
+		if err := form.RemoveAll(); err != nil {
+			t.Error(err)
+		}
+	})
+	if dst.Locale != "en" || dst.Source != "" || c.Request.PostForm.Get("locale") != "en" {
+		t.Fatalf("bound multipart form = %+v", dst)
+	}
+	if c.Request.Form.Get("locale") != "en" || c.Request.Form.Get("source") != "url" {
+		t.Fatalf("original Form = %v", c.Request.Form)
 	}
 }
 
@@ -537,6 +638,10 @@ func TestReadAndRestoreBodyLimitsKnownLengthRead(t *testing.T) {
 	}
 	if len(raw) != MaxBodyBytes+1 {
 		t.Fatalf("len(raw) = %d, want %d", len(raw), MaxBodyBytes+1)
+	}
+	restored, err := io.ReadAll(c.Request.Body)
+	if err != nil || string(restored) != body {
+		t.Fatalf("restored %d bytes, want %d, err = %v", len(restored), len(body), err)
 	}
 }
 

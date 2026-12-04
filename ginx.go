@@ -4,15 +4,16 @@
 //
 // 这些函数不含任何业务语义，按请求在 gin.Context 上缓存解析结果，适合作为各服务的通用请求处理底座。
 //
-// 支持的 body 类型为 application/json 与 application/x-www-form-urlencoded；不支持
-// multipart/form-data（通常携带文件、体积大，与按 MaxBodyBytes 轻量探取的定位冲突）。
+// ParseBody 支持探测 application/json 与 application/x-www-form-urlencoded。BindBody 还支持
+// Gin 原生绑定器可处理的请求体，包括 multipart/form-data。
 //
-// 并发安全：与 gin.Context 本身一致。本包函数会替换 c.Request.Body、临时修改 URL.RawQuery，
+// 并发安全：与 gin.Context 本身一致。本包函数会替换 c.Request.Body 并更新表单缓存，
 // 必须在处理该请求的 handler goroutine 内调用，不得跨 goroutine 并发操作同一个 Context。
 package ginx
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 	gtkitjson "github.com/gtkit/json/v2"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 )
 
 // MaxBodyBytes 是 ParseBody 允许读取并解析的请求 body 软上限，超过则视为不可解析、返回空结果。
@@ -144,30 +146,50 @@ func jsonScalarString(value any) string {
 	}
 }
 
-// BindBody 仅将请求 body 绑定到 obj。绑定前临时清空 URL.RawQuery，避免 gin 在 form 模式下把
-// query 参数一并并入绑定结果——确保只信任 body、不信任 query；绑定结束后恢复 RawQuery。
-// context、Request 或 URL 为 nil 时返回 ErrInvalidBindContext。
+// BindBody 按不区分大小写的媒体类型使用 Gin 原生绑定器读取请求 body。表单字段只取自 body，
+// 包括上游已经解析表单的请求。context、Request 或 URL 为 nil 时返回 ErrInvalidBindContext。
 //
-// 绑定会消费 body 流（一次性语义）：同一请求内第二次调用将读到空 body。如需先探取字段再绑定，
-// 先调用 ParseBody（它会回填 body）、再调用本函数。
+// 绑定会消费 body 流。需要先探取字段时可先调用 ParseBody，需要反复绑定时可用 BindBodyCached。
+// 先前的读取失败仍可通过错误链判定。
 func BindBody(c *gin.Context, obj any) error {
 	if c == nil || c.Request == nil || c.Request.URL == nil {
 		return ErrInvalidBindContext
 	}
-	// 临时清空 RawQuery，防止 ShouldBind 在 form 模式下把 URL query 字段并入 body 绑定。只信 body，不信 query
-	rawQuery := c.Request.URL.RawQuery
-	c.Request.URL.RawQuery = ""
-	defer func() { c.Request.URL.RawQuery = rawQuery }()
+	if failed, ok := c.Request.Body.(*failedBody); ok {
+		return fmt.Errorf("bind body: %w", failed.err)
+	}
 
-	if err := c.ShouldBind(obj); err != nil {
-		// 部分 JSON backend（jsoniter/go_json）会丢弃或改写 *http.MaxBytesError，
-		// 此处优先回填 reader 层捕获到的硬上限错误，保证 IsRequestBodyTooLarge 跨 backend 一致。
-		if maxErr := requestBodyLimitError(c); maxErr != nil {
-			return fmt.Errorf("bind body: %w", maxErr)
-		}
+	err := bindRequestBody(c.Request, c.ContentType(), obj)
+	// 部分 JSON 后端会吞掉或改写读取错误，优先返回 reader 层观察到的硬限长错误。
+	if maxErr := requestBodyLimitError(c); maxErr != nil {
+		return fmt.Errorf("bind body: %w", maxErr)
+	}
+	if err != nil {
 		return fmt.Errorf("bind body: %w", err)
 	}
 	return nil
+}
+
+func bindRequestBody(req *http.Request, contentType string, obj any) error {
+	binder := binding.Default(req.Method, strings.ToLower(contentType))
+	switch binder {
+	case binding.Form:
+		binder = binding.FormPost
+	case binding.FormMultipart:
+	default:
+		return binder.Bind(req, obj)
+	}
+
+	bodyRequest := *req
+	if bodyRequest.Form == nil {
+		// 让 ParseForm 跳过 URL 查询，已解析的 Form 继续接收 multipart 字段。
+		bodyRequest.Form = make(url.Values)
+	}
+	err := binder.Bind(&bodyRequest, obj)
+	// 归还解析后的表单，HTTP 服务器会通过原请求的 MultipartForm 清理临时文件。
+	req.PostForm = bodyRequest.PostForm
+	req.MultipartForm = bodyRequest.MultipartForm
+	return err
 }
 
 // LimitRequestBody 用 http.MaxBytesReader 为请求 body 设置硬上限 maxBytes：调用后，任何对 body
@@ -193,10 +215,8 @@ func IsRequestBodyTooLarge(err error) bool {
 	return ok
 }
 
-// bodyLimitState 记录 LimitRequestBody 包装的 reader 在读取过程中是否触发了硬上限。
-// 一旦底层 http.MaxBytesReader 返回 *http.MaxBytesError，就把它保存下来，供 BindBody 在
-// ShouldBind 出错后回填——因为部分 gin JSON backend（jsoniter/go_json）会丢弃或改写该错误，
-// 导致 errors.As 无法识别，必须在 reader 层自行捕获。
+// bodyLimitState 保存底层 http.MaxBytesReader 的错误，使 BindBody 可统一判定硬限长，
+// 包括底层 JSON 解码器改写错误或提前结束的情况。
 type bodyLimitState struct {
 	maxErr *http.MaxBytesError
 }
@@ -323,7 +343,8 @@ func parseRawBodySources(contentType string, rawBody []byte) BodySources {
 		if err := dec.Decode(&m); err != nil {
 			return BodySources{Err: fmt.Errorf("%w: %w", ErrMalformedBody, err)}
 		}
-		if dec.More() {
+		// 用标准库校验完整文档，使顶层尾部的处理在各 JSON 后端一致。
+		if !json.Valid(rawBody) {
 			return BodySources{Err: fmt.Errorf("%w: unexpected trailing data", ErrMalformedBody)}
 		}
 		return BodySources{Available: true, JSON: m}
@@ -338,24 +359,37 @@ func parseRawBodySources(contentType string, rawBody []byte) BodySources {
 	}
 }
 
-// readAndRestoreBody 读取至多 MaxBodyBytes+1 字节的 body（多读 1 字节用于判断是否超限），
-// 并通过 multiReadCloser 把已读内容拼回 c.Request.Body，保证后续 ShouldBind 仍能完整读取。
-//
-// 对于 ContentLength 已知的请求，skipBodyParse 已保证 body 不超过限制，读取后 body 始终耗尽，
-// 直接用 bytes.NewReader 恢复即可。对于 chunked（ContentLength < 0），仅在读到限制上限时
-// 才需要 io.MultiReader 保留未读的剩余部分；未触顶时 body 已耗尽，同样使用 bytes.NewReader。
+// readAndRestoreBody 探测至多 MaxBodyBytes+1 字节，成功时回填已读内容。
+// 读满探测额度时继续保留原流的未读部分，发生读取错误时保留底层错误。
 func readAndRestoreBody(c *gin.Context) ([]byte, error) {
 	body := c.Request.Body
 	raw, err := io.ReadAll(io.LimitReader(body, int64(MaxBodyBytes)+1))
-	if c.Request.ContentLength < 0 && len(raw) > MaxBodyBytes {
+	if err != nil {
+		preserveBodyReadError(c.Request, err)
+		return nil, fmt.Errorf("read body: %w", err)
+	}
+	if len(raw) > MaxBodyBytes {
 		c.Request.Body = newMultiReadCloser(io.MultiReader(bytes.NewReader(raw), body), body)
 	} else {
 		c.Request.Body = newMultiReadCloser(bytes.NewReader(raw), body)
 	}
-	if err != nil {
-		return raw, fmt.Errorf("read body: %w", err)
-	}
 	return raw, nil
+}
+
+type failedBody struct {
+	io.Closer
+	err error
+}
+
+// Read 直接返回已知的读取错误，避免下游把已读前缀当成完整请求体。
+func (b *failedBody) Read([]byte) (int, error) {
+	return 0, b.err
+}
+
+func preserveBodyReadError(req *http.Request, err error) {
+	if _, failed := req.Body.(*failedBody); !failed {
+		req.Body = &failedBody{Closer: req.Body, err: err}
+	}
 }
 
 type multiReadCloser struct {

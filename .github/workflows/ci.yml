@@ -36,15 +36,13 @@ jobs:
       # 基准测试，用于跟踪性能基线变化
       - run: go test -bench=. -benchmem -count=1 -timeout=5m ./...
 
-  # JSON backend 兼容矩阵：gin 允许通过 build tag 切换 JSON 实现，
-  # 不同实现对 *http.MaxBytesError 的保留方式不同（jsoniter 改写、go_json 吞成 EOF），
-  # 必须逐一验证硬限长识别等 backend 敏感行为不回归。
+  # 验证 Gin 与 gtkit/json 各后端的请求体限长错误和 JSON 文档校验。
   test-json-backends:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        tags: [jsoniter, go_json, sonic]
+        tags: [jsoniter, go_json, sonic, jsonv2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

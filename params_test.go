@@ -162,6 +162,35 @@ func TestQuerySliceStrict(t *testing.T) {
 	}
 }
 
+func TestStrictQueryRejectsInvalidEncoding(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{name: "invalid value", raw: "id=42&id=%"},
+		{name: "invalid key", raw: "id=42&%xx=abc"},
+		{name: "invalid separator", raw: "id=42&view=a;b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newContext(http.MethodGet, "/preferences", "", "")
+			c.Request.URL.RawQuery = tt.raw
+			if got, err := SingleValueQuery(c, "id"); got != "" || !errors.Is(err, ErrInvalidQueryValue) {
+				t.Fatalf("SingleValueQuery = %q, err = %v", got, err)
+			}
+			if got, err := QueryStrict[int](c, "id"); got != 0 || !errors.Is(err, ErrInvalidQueryValue) {
+				t.Fatalf("QueryStrict = %d, err = %v", got, err)
+			}
+			if got, err := QuerySliceStrict[int](c, "id"); got != nil || !errors.Is(err, ErrInvalidQueryValue) {
+				t.Fatalf("QuerySliceStrict = %v, err = %v", got, err)
+			}
+			if got := Query[int](c, "id", 0); got != 42 {
+				t.Fatalf("Query = %d, want 42", got)
+			}
+		})
+	}
+}
+
 func TestParam(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	c := newContext(http.MethodGet, "/x", "", "")
@@ -331,5 +360,9 @@ func TestQuerySlice(t *testing.T) {
 	// nil context → nil
 	if got := QuerySlice[int64](nil, "id"); got != nil {
 		t.Fatalf("nil context = %v, want nil", got)
+	}
+	c.Request.URL = nil
+	if got := QuerySlice[int64](c, "id"); got != nil {
+		t.Fatalf("nil URL = %v, want nil", got)
 	}
 }

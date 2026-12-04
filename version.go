@@ -1,4 +1,4 @@
 package ginx
 
 // Version 是 ginx 的当前版本号。
-const Version = "v1.2.0"
+const Version = "v1.3.0"
