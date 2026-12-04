@@ -21,18 +21,5 @@ coverage/
 coverage.out
 *.log
 
-# Harness: 本地工具与 Agent 运行产物
-.harness/
-.claude/
-.codex/
-.agents/
-.openspec-auto/
-.openspec-auto-backup/
-.learnings/
-openspec/
-tools/
-AGENTS.md
-CLAUDE.md
-findings.md
-progress.md
-task_plan.md
+.Ds_Store
+*.out
